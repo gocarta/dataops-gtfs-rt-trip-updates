@@ -159,7 +159,7 @@ def debouncer(wait_seconds):
         elapsed = now - last_called["time"]
 
         if elapsed < wait_seconds:
-            print("sleeping", wait_seconds - elapsed, "seconds")
+            print("[dataops-gtfs-rt-trip-updated] sleeping", wait_seconds - elapsed, "seconds")
             sleep(wait_seconds - elapsed)
 
         last_called["time"] = perf_counter()
@@ -251,11 +251,12 @@ while True:
                 trip_update.trip.trip_id = gtfs_trip_id
                 trip_update.trip.direction_id = int(gtfs_scheduled_trip["direction_id"])
             else:
-                gtfs_scheduled_trip = None
-                gtfs_trip_id = None
-                gtfs_stop_sequence = None
-                trip_update.trip_id = tatrip
-                trip_update.trip.direction_id = route_direction
+                print("trip_lookup_key:", trip_lookup_key)
+                # gtfs_scheduled_trip = None
+                # gtfs_trip_id = None
+                # gtfs_stop_sequence = None
+                # trip_update.trip.trip_id = tatrip
+                # trip_update.trip.direction_id = route_direction
                 raise Exception("[dataops-gtfs-rt-trip-updates] unfound gtfs match")
 
             entity.id = gtfs_trip_id
@@ -282,6 +283,7 @@ while True:
                 trip_start_time
             )  # convert 38940 to 10:49:00
 
+            prdtm_repeats = defaultdict(int)
             for i, clever_stop_time in enumerate(clever_stop_predictions):
                 stu = trip_update.stop_time_update.add()
 
@@ -328,7 +330,12 @@ while True:
 
                 # e.g., "20260527 19:29"
                 prdtm = clever_stop_time["prdtm"]
-                prdtm = datetime.datetime.strptime(prdtm, "%Y%m%d %H:%M")
+
+                # avoid tripping Rule E022
+                prdtm_repeats[prdtm] += 1
+                prdtm += ":" + str(-1 + prdtm_repeats[prdtm]).zfill(2)
+
+                prdtm = datetime.datetime.strptime(prdtm, "%Y%m%d %H:%M:%S")
                 prdtm = prdtm.replace(tzinfo=ZoneInfo(GTFS_TIMEZONE))
                 prdtm_ts = int(prdtm.timestamp())
                 stu.arrival.time = prdtm_ts
