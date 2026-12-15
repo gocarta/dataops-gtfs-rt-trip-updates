@@ -101,7 +101,7 @@ scheduled_stop_times = client.get_dataset_as_json(
 )
 print("[dataops-gtfs-rt-trip-updates] got scheduled_stop_times as json")
 
-trips_lookup = {}
+trips_lookup = defaultdict(list)
 stop_times_lookup = {}
 
 for trip in scheduled_bus_trips:
@@ -113,14 +113,14 @@ for trip in scheduled_bus_trips:
         int(start_hours) * 60 * 60 + int(start_minutes) * 60 + int(start_seconds)
     )
     key = (gtfs_service_id, route_id, gtfs_headsign, start_time)
-    trips_lookup[key] = trip
+    trips_lookup[key].append(trip)
 
-gtfs_trip_stop_sequence = defaultdict(list)
+gtfs_trip_stop_sequences = defaultdict(list)
 for stop_time in scheduled_stop_times:
     trip_id = str(stop_time["trip_id"])
 
     # we use stop_sequence_actual not stop_sequence because sometimes stop_sequence will jump, like going from 52 to 54 and skipping 53
-    gtfs_trip_stop_sequence[trip_id].append(
+    gtfs_trip_stop_sequences[trip_id].append(
         (
             stop_time["stop_name"],
             stop_time["stop_sequence_actual"],
@@ -128,12 +128,12 @@ for stop_time in scheduled_stop_times:
         )
     )
 
-for key in gtfs_trip_stop_sequence:
+for key in gtfs_trip_stop_sequences:
     # make we resort the stops by stop_sequence_actual just in case they aren't in order in the scheduled_stop_times dataset
-    gtfs_trip_stop_sequence[key].sort(key=lambda it: it[1])
+    gtfs_trip_stop_sequences[key].sort(key=lambda it: it[1])
 
-    gtfs_trip_stop_sequence[key] = [
-        name for name, seq, arrival_time in gtfs_trip_stop_sequence[key]
+    gtfs_trip_stop_sequences[key] = [
+        name for name, seq, arrival_time in gtfs_trip_stop_sequences[key]
     ]
 
 for stop_time in scheduled_stop_times:
@@ -159,7 +159,11 @@ def debouncer(wait_seconds):
         elapsed = now - last_called["time"]
 
         if elapsed < wait_seconds:
-            print("[dataops-gtfs-rt-trip-updated] sleeping", wait_seconds - elapsed, "seconds")
+            print(
+                "[dataops-gtfs-rt-trip-updated] sleeping",
+                wait_seconds - elapsed,
+                "seconds",
+            )
             sleep(wait_seconds - elapsed)
 
         last_called["time"] = perf_counter()
@@ -217,7 +221,11 @@ while True:
 
             route_id = clever_stop_predictions_0["rt"]
             route_direction = clever_stop_predictions_0["rtdir"]
+            # print("route_direction:", route_direction)
+
+            # destination is not necessarily unique in the sense that you could have an inbound and outbound trip with the same destination
             destination = clever_stop_predictions_0["des"]
+            # print("destination:", destination)
             trip_start_time = clever_stop_predictions_0["stst"]
             trip_start_date = clever_stop_predictions_0["stsd"]  # "2026-05-25"
             tmstmp = clever_stop_predictions_0["tmstmp"]  # "20260527 19:08"
@@ -244,20 +252,41 @@ while True:
                 gtfs_realtime_pb2.TripDescriptor.SCHEDULED
             )
 
-            if trip_lookup_key in trips_lookup:
-                gtfs_scheduled_trip = trips_lookup[trip_lookup_key]
-                gtfs_trip_id = gtfs_scheduled_trip["trip_id"]
-                gtfs_stop_sequence = gtfs_trip_stop_sequence[gtfs_trip_id]
-                trip_update.trip.trip_id = gtfs_trip_id
-                trip_update.trip.direction_id = int(gtfs_scheduled_trip["direction_id"])
-            else:
-                print("trip_lookup_key:", trip_lookup_key)
-                # gtfs_scheduled_trip = None
-                # gtfs_trip_id = None
-                # gtfs_stop_sequence = None
-                # trip_update.trip.trip_id = tatrip
-                # trip_update.trip.direction_id = route_direction
-                raise Exception("[dataops-gtfs-rt-trip-updates] unfound gtfs match")
+            # print("looking up", trip_lookup_key)
+            if trip_lookup_key not in trips_lookup:
+                raise Exception(
+                    "[dataops-gtfs-rt-trip-updates] trip lookup not found:",
+                    trip_lookup_key,
+                )
+
+            # sometimes you could have two trips starting on the same route at the same time, 1 inbound and 1 outbound
+            matched_trips = trips_lookup[trip_lookup_key]
+            # print("matched_trips:", matched_trips)
+
+            # print("len(matched_trips):", len(matched_trips))
+            gtfs_trip_id = None
+            gtfs_stop_sequence = None
+            stop_sequence_offset = None
+            for gtfs_scheduled_trip in matched_trips:
+                try:
+                    gtfs_trip_id = gtfs_scheduled_trip["trip_id"]
+                    gtfs_stop_sequence = gtfs_trip_stop_sequences[gtfs_trip_id]
+                    stop_sequence_offset = find_sublist(
+                        gtfs_stop_sequence, clever_stop_sequence
+                    )
+                    # print("MATCHED", gtfs_scheduled_trip)
+                except Exception as e:
+                    # print("not a match")
+                    pass
+            if stop_sequence_offset is None:
+                raise Exception("[dataops-gtfs-rt-trip-updates] failed to find match")
+
+            # print("gtfs_scheduled_trip:", gtfs_scheduled_trip)
+            trip_update.trip.trip_id = gtfs_trip_id
+            trip_update.trip.direction_id = int(gtfs_scheduled_trip["direction_id"])
+
+            trip_update.trip.trip_id = gtfs_trip_id
+            trip_update.trip.direction_id = int(gtfs_scheduled_trip["direction_id"])
 
             entity.id = gtfs_trip_id
 
@@ -274,15 +303,13 @@ while True:
                 raise Exception(
                     "[gtfs-rt-trip-updated] there are more stops in clever_stop_sequence than in gtfs_stop_sequence!"
                 )
-            stop_sequence_offset = find_sublist(
-                gtfs_stop_sequence, clever_stop_sequence
-            )
 
             trip_update.trip.route_id = route_id
             trip_update.trip.start_time = hms(
                 trip_start_time
             )  # convert 38940 to 10:49:00
 
+            # print("iterating over clever_stop_predictions")
             prdtm_repeats = defaultdict(int)
             for i, clever_stop_time in enumerate(clever_stop_predictions):
                 stu = trip_update.stop_time_update.add()
@@ -296,6 +323,8 @@ while True:
 
                 stop_sequence = stop_sequence_offset + i
 
+                # we can't use stop name because it's not reliable
+                # for example it might be Dodson & Camden in the GTFS, but Dodson & Camden-0 in Clever
                 stop_time_lookup_key = (
                     gtfs_trip_id,
                     str(clever_stop_id),
@@ -322,8 +351,14 @@ while True:
                         "[gtfs-rt-trip-updates] clever_stop_sequence:",
                         clever_stop_sequence,
                     )
+                    print(
+                        f"[gtfs-rt-trip-updates] len(gtfs_stop_sequence): {len(gtfs_stop_sequence)}"
+                    )
+                    print(
+                        f"[gtfs-rt-trip-updates] len(clever_stop_sequence): {len(clever_stop_sequence)}"
+                    )
                     raise Exception(
-                        "[gtfs-rt-trip-updates] unmatched:", stop_time_lookup_key
+                        f"[gtfs-rt-trip-updates] unmatched: gtfs_trip_id={gtfs_trip_id}, clever_stop_id={clever_stop_id}, stop_sequence={stop_sequence}"
                     )
 
                 gtfs_stop_id = gtfs_stop_time["stop_id"]
